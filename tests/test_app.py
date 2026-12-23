@@ -1,9 +1,14 @@
 import csv
 import io
+import json
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from openpyxl import load_workbook
 
 from app import create_app
 
@@ -27,6 +32,7 @@ class AppIntegrationTests(unittest.TestCase):
             "email": f"{userid}@example.com",
             "address": "123 Test Street",
             "country": "US",
+            "phone": "5550100",
             "currency": "USD",
         })
 
@@ -49,7 +55,7 @@ class AppIntegrationTests(unittest.TestCase):
             "category": "Food",
             "amount": 25.50,
             "currency": "USD",
-            "account": "Bank Accounts",
+            "account": "Bank Account",
             "note": "Lunch",
             "description": "Integration test",
         }
@@ -127,7 +133,7 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(exported.status_code, 200)
         self.assertIn("text/csv", exported.content_type)
         rows = list(csv.DictReader(io.StringIO(exported.data.decode("utf-8-sig"))))
-        self.assertEqual({row["note"] for row in rows}, {"csv-first", "csv-second"})
+        self.assertEqual({row["Note"] for row in rows}, {"csv-first", "csv-second"})
         for _ in range(2):
             response = bob.post("/api/import", data={
                 "file": (io.BytesIO(exported.data), "transactions.csv"),
@@ -160,6 +166,115 @@ class AppIntegrationTests(unittest.TestCase):
         self.assertEqual(stats.status_code, 200)
         self.assertEqual(stats.get_json()["expenses"], today.month * 7.25)
         self.assertEqual(len(self.items(client.get("/api/transactions?limit=100&offset=0"), "transactions")), 13)
+
+    def add(self, client, **overrides):
+        response = client.post("/api/transactions", json=self.transaction(**overrides))
+        self.assertEqual(response.status_code, 201, response.get_json())
+
+    def fake_rates(self, unavailable=()):
+        """Fake the rates API: every rate is 2, and the unavailable currencies fail."""
+        calls = []
+
+        def respond(url, timeout=None):
+            query = {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+            calls.append(query["base"])
+            if query["base"] in unavailable:
+                raise OSError("rates service unavailable")
+            return io.BytesIO(json.dumps([{
+                "base": query["base"], "quote": query["quotes"], "rate": 2, "date": query["date"],
+            }]).encode())
+
+        patcher = patch("exchange_rates.urlopen", respond)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_period_report_boundaries_and_totals(self):
+        client = self.authenticated_client("alice")
+        for day, amount in (("2023-12-31", 1), ("2024-01-01", 2), ("2024-02-29", 4),
+                            ("2024-03-31", 8), ("2024-04-01", 16), ("2024-12-31", 32), ("2025-01-01", 64)):
+            self.add(client, date=day, amount=amount)
+        for period, day, expected, months in (
+            ("month", "2024-02-10", 4, 1), ("quarter", "2024-02-10", 14, 3),
+            ("half-year", "2024-06-30", 30, 6), ("half-year", "2024-07-01", 32, 6), ("year", "2024-07-01", 62, 12),
+        ):
+            with self.subTest(period=period, day=day):
+                report = client.get(f"/api/stats?period={period}&date={day}").get_json()
+                self.assertEqual(report["expenses"], expected)
+                self.assertEqual(report["balance"], -expected)
+                self.assertEqual(len(report["monthly"]), months)
+                self.assertEqual(sum(item["expenses"] for item in report["monthly"]), expected)
+
+    def test_period_report_edge_cases(self):
+        client = self.authenticated_client("alice")
+        self.add(client, date=(date.today() + timedelta(days=1)).isoformat())
+        for query in ("period=decade", "period=month&date=nonsense", "period=month&date="):
+            with self.subTest(query=query):
+                self.assertEqual(client.get(f"/api/stats?{query}").status_code, 400)
+        for day in ("0001-01-01", "9999-12-31", (date.today() + timedelta(days=1)).isoformat()):
+            with self.subTest(day=day):
+                response = client.get(f"/api/stats?period=year&date={day}")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["expenses"], 0)
+        self.assertEqual(self.client.get("/api/stats?period=year").status_code, 401)
+
+    def test_period_report_ignores_missing_rates_outside_period(self):
+        self.fake_rates(unavailable={"EUR"})
+        client = self.authenticated_client("alice")
+        self.add(client, date="2023-05-01", currency="EUR")
+        self.add(client, date="2024-05-01", amount=10)
+        self.add(client, date="2024-05-02", amount=10, currency="GBP")
+        report = client.get("/api/stats?period=month&date=2024-05-01")
+        self.assertEqual(report.status_code, 200)
+        self.assertEqual(report.get_json()["expenses"], 30)
+        self.assertEqual(report.get_json()["foreign_totals"], [
+            {"type": "Expense", "currency": "GBP", "total": 10, "converted_total": 20}])
+        # If the report really needs the missing rate, it should still show an error.
+        self.assertEqual(client.get("/api/stats?period=month&date=2023-05-01").status_code, 503)
+        self.assertEqual(client.get("/api/stats").status_code, 503)
+
+    def test_fetched_rates_survive_a_later_failure(self):
+        calls = self.fake_rates(unavailable={"GBP"})
+        client = self.authenticated_client("alice")
+        self.add(client, currency="GBP")
+        self.add(client, currency="EUR")
+        self.add(client, currency="EUR")
+        for _ in range(3):
+            self.assertEqual(client.get("/api/stats").status_code, 503)
+        self.assertEqual(calls.count("EUR"), 1)
+
+    def test_transaction_filters(self):
+        client = self.authenticated_client("alice")
+        other = self.authenticated_client("bob")
+        self.add(client, date="2024-01-01", note="100% cotton", description="Shirt", category="Apparel")
+        self.add(client, date="2024-02-01", note="one", description="Bus_pass", category="Transport", account="Cash")
+        self.add(client, date="2024-03-01", type="income", note="two", description="Pay", category="Salary")
+        self.add(other, note="bob-only", description="Shirt")
+        for query, expected in (
+            ("", ["Pay", "Bus_pass", "Shirt"]), ("type=income", ["Pay"]), ("type=expense", ["Bus_pass", "Shirt"]),
+            ("category=Transport", ["Bus_pass"]), ("account=Cash", ["Bus_pass"]),
+            ("from=2024-02-01", ["Pay", "Bus_pass"]), ("to=2024-02-01", ["Bus_pass", "Shirt"]),
+            ("from=2024-02-01&to=2024-02-01", ["Bus_pass"]), ("q=SHIRT", ["Shirt"]), ("q=salary", ["Pay"]),
+            ("q=%25", ["Shirt"]), ("q=_", ["Bus_pass"]), ("q=%5C", []), ("q=bob-only", []),
+            ("q=%27%20OR%201%3D1--", []), ("type=&category=&q=%20", ["Pay", "Bus_pass", "Shirt"]),
+            ("type=expense&limit=1&offset=1", ["Shirt"]),
+        ):
+            with self.subTest(query=query):
+                items = self.items(client.get(f"/api/transactions?{query}"), "transactions")
+                self.assertEqual([item["description"] for item in items], expected)
+        for query in ("type=other", "from=nope", "to=2024-13-01", "from=2024-02-02&to=2024-02-01",
+                      "offset=99999999999999999999", "limit=x"):
+            with self.subTest(query=query):
+                self.assertEqual(client.get(f"/api/transactions?{query}").status_code, 400)
+
+    def test_xlsx_export_survives_control_characters(self):
+        client = self.authenticated_client("alice")
+        self.add(client, note="before\x0bafter")
+        response = client.get("/api/export?format=xlsx")
+        self.assertEqual(response.status_code, 200)
+        rows = list(load_workbook(io.BytesIO(response.data)).active.iter_rows(values_only=True))
+        self.assertEqual(rows[1][4], "beforeafter")
+        self.assertEqual(rows[1][9], 25.5)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ from transfer import export_data, import_data, transaction_key
 CURRENCIES = {'EUR', 'USD', 'INR', 'JPY', 'CNY', 'MYR', 'GBP', 'SGD', 'AED'}
 CATEGORIES = {'Food', 'Groceries', 'Apparel', 'Household', 'Pets', 'Social Life', 'Transport', 'Culture', 'Beauty', 'Health', 'Education', 'Gift', 'Miscelaneous', 'Bad Debt', 'Taxes', 'Salary', 'Business', 'Investments', 'Other'}
 ACCOUNTS = {'Cash', 'Credit Card', 'Bank Account', 'Gift Coupon'}
+MAX_OFFSET = 2 ** 63 - 1  # SQLite can't take a bigger number than this
+REPORT_MONTHS = {'month': 1, 'quarter': 3, 'half-year': 6, 'year': 12}
 FIELDS = ('type', 'date', 'category', 'amount', 'currency', 'account', 'note', 'description')
 
 
@@ -349,6 +351,39 @@ def create_app(config=None):
             g.user = db().execute('SELECT * FROM users WHERE id=?', (g.user['id'],)).fetchone()
         return jsonify(public_user(g.user))
 
+    def transaction_filters(args):
+        """Build the extra WHERE conditions for the transaction filters. Blank filters are skipped."""
+        where, params = '', []
+        kind = args.get('type', '').strip().capitalize()
+        if kind:
+            if kind not in ('Income', 'Expense'):
+                raise ValueError('Type must be Income or Expense.')
+            where += ' AND type=?'
+            params.append(kind)
+        for field in ('category', 'account'):
+            value = args.get(field, '').strip()
+            if value:
+                where += f' AND {field}=?'
+                params.append(value)
+        bounds = {}
+        for name, operator in (('from', '>='), ('to', '<=')):
+            value = args.get(name, '').strip()
+            if value:
+                try:
+                    bounds[name] = date.fromisoformat(value).isoformat()
+                except ValueError as exc:
+                    raise ValueError('Enter valid filter dates.') from exc
+                where += f' AND date{operator}?'
+                params.append(bounds[name])
+        if len(bounds) == 2 and bounds['from'] > bounds['to']:
+            raise ValueError('The start date must be on or before the end date.')
+        search = args.get('q', '').strip()
+        if search:
+            pattern = '%' + re.sub(r'([\\%_])', r'\\\1', search) + '%'
+            where += " AND (description LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')"
+            params += [pattern] * 3
+        return where, params
+
     @app.route('/api/transactions', methods=['GET', 'POST'])
     @auth
     def transactions():
@@ -362,7 +397,10 @@ def create_app(config=None):
             offset = max(0, int(request.args.get('offset', 0)))
         except ValueError:
             raise ValueError('Invalid pagination.')
-        rows = db().execute('SELECT id,type,date,category,amount,currency,account,note,description,recurring_id FROM transactions WHERE user_id=? ORDER BY date DESC,id DESC LIMIT ? OFFSET ?', (g.user['id'], limit, offset)).fetchall()
+        if offset > MAX_OFFSET:
+            raise ValueError('Invalid pagination.')
+        where, params = transaction_filters(request.args)
+        rows = db().execute('SELECT id,type,date,category,amount,currency,account,note,description,recurring_id FROM transactions WHERE user_id=?' + where + ' ORDER BY date DESC,id DESC LIMIT ? OFFSET ?', (g.user['id'], *params, limit, offset)).fetchall()
         return jsonify([dict(row) for row in rows])
 
     @app.put('/api/transactions/<int:transaction_id>')
@@ -426,13 +464,34 @@ def create_app(config=None):
     def stats():
         materialize()
         today = date.today()
-        original_rows = db().execute('SELECT * FROM transactions WHERE user_id=? AND date<=?', (g.user['id'], today.isoformat())).fetchall()
+        first, last, start, size = '', today.isoformat(), None, 0
+        if 'period' in request.args:
+            size = REPORT_MONTHS.get(request.args.get('period'))
+            if size is None:
+                raise ValueError('Invalid report period.')
+            try:
+                anchor = date.fromisoformat(request.args.get('date', today.isoformat()))
+            except ValueError as exc:
+                raise ValueError('Invalid report date.') from exc
+            start = date(anchor.year, ((anchor.month - 1) // size) * size + 1, 1)
+            end_month = start.month + size - 1
+            end = date(start.year, end_month, calendar.monthrange(start.year, end_month)[1])
+            first, last = start.isoformat(), min(last, end.isoformat())
+        # Load only the selected dates, so a missing rate from another year doesn't break this report.
+        original_rows = db().execute('SELECT id,type,date,category,amount,currency,account FROM transactions WHERE user_id=? AND date>=? AND date<=?', (g.user['id'], first, last)).fetchall()
+        rates = {}
         rows = []
         for original in original_rows:
             row = dict(original)
-            row['amount'] = Decimal(row['amount']) * historical_rate(db(), row['date'], row['currency'], g.user['currency'])
+            rate_key = (row['date'], row['currency'])
+            if rate_key not in rates:
+                rates[rate_key] = historical_rate(db(), *rate_key, g.user['currency'])
+                # Save each rate as we get it. If a later one fails we don't have to fetch this one
+                # again, and the database isn't locked while we wait on the network.
+                if db().in_transaction:
+                    db().commit()
+            row['amount'] = Decimal(row['amount']) * rates[rate_key]
             rows.append(row)
-        db().commit()
         def totals(items):
             inc = sum((Decimal(r['amount']) for r in items if r['type'] == 'Income'), Decimal(0))
             out = sum((Decimal(r['amount']) for r in items if r['type'] == 'Expense'), Decimal(0))
@@ -444,25 +503,13 @@ def create_app(config=None):
                      'converted_total': float(sum((r['amount'] for r in items if r['type'] == kind and r['currency'] == code), Decimal(0)))}
                     for kind in ('Income', 'Expense')
                     for code in sorted({r['currency'] for r in items if r['type'] == kind and r['currency'] != g.user['currency']})]
-        if 'period' in request.args:
-            sizes = {'month': 1, 'quarter': 3, 'half-year': 6, 'year': 12}
-            period = request.args.get('period')
-            if period not in sizes:
-                raise ValueError('Invalid report period.')
-            try:
-                anchor = date.fromisoformat(request.args.get('date', today.isoformat()))
-            except ValueError as exc:
-                raise ValueError('Invalid report date.') from exc
-            size = sizes[period]
-            start = date(anchor.year, ((anchor.month - 1) // size) * size + 1, 1)
-            selected = [r for r in rows if start <= date.fromisoformat(r['date']) and
-                        (date.fromisoformat(r['date']).year - start.year) * 12 + date.fromisoformat(r['date']).month - start.month < size]
+        if start is not None:
             categories = [{'type': kind, 'category': category,
-                           'total': float(sum((r['amount'] for r in selected if r['type'] == kind and r['category'] == category), Decimal(0)))}
-                          for kind in ('Income', 'Expense') for category in sorted({r['category'] for r in selected if r['type'] == kind})]
-            monthly = [{'month': f'{start.year}-{m:02}', **totals([r for r in selected if r['date'].startswith(f'{start.year}-{m:02}')])}
+                           'total': float(sum((r['amount'] for r in rows if r['type'] == kind and r['category'] == category), Decimal(0)))}
+                          for kind in ('Income', 'Expense') for category in sorted({r['category'] for r in rows if r['type'] == kind})]
+            monthly = [{'month': f'{start.year}-{m:02}', **totals([r for r in rows if r['date'].startswith(f'{start.year}-{m:02}')])}
                        for m in range(start.month, start.month + size)]
-            return jsonify(**totals(selected), categories=categories, monthly=monthly, currency=g.user['currency'], foreign_totals=foreign_totals(selected))
+            return jsonify(**totals(rows), categories=categories, monthly=monthly, currency=g.user['currency'], foreign_totals=foreign_totals(rows))
         ytd = [r for r in rows if r['date'].startswith(str(today.year))]
         month = [r for r in ytd if r['date'].startswith(today.strftime('%Y-%m'))]
         year_totals = totals(ytd)

@@ -7,6 +7,7 @@ from zipfile import BadZipFile, ZipFile
 from xml.etree.ElementTree import ParseError
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.utils.exceptions import InvalidFileException
 
 HEADERS = ('Period', 'Accounts', 'Category', 'Subcategory', 'Note', 'EUR',
@@ -52,7 +53,8 @@ def export_data(fields, rows, format_name):
         sheet.title = 'Sheet1'
         sheet.append(HEADERS)
         for row in converted_rows():
-            sheet.append([float(Decimal(value)) if index in (5, 9, 11) and value != '' else value
+            # Excel files can't hold control characters, and a single one fails the whole export.
+            sheet.append([float(Decimal(value)) if index in (5, 9, 11) and value != '' else ILLEGAL_CHARACTERS_RE.sub('', value)
                           for index, value in enumerate(row)])
             for cell in sheet[sheet.max_row]:
                 if isinstance(cell.value, str):

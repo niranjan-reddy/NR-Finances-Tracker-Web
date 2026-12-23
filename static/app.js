@@ -5,7 +5,13 @@ const $$ = selector => [...document.querySelectorAll(selector)];
 const state = { user: null, stats: null, offset: 0, limit: 25, recurring: false, recurringItems: [], editingItem: null, recentItems: [], transactionItems: [], loading: false, reloadTransactions: false, more: true };
 const report = { period: 'year', anchor: new Date(), data: null, request: 0 };
 const breakdowns = { year: { anchor: new Date(), request: 0 }, month: { anchor: new Date(), request: 0 } };
-const colors = ['#315c43', '#9cbd77', '#d2dfaa', '#d5b68f', '#91afa5', '#b6a2c3'];
+// The seven biggest categories get their own color, the rest share grey.
+const colors = {
+  light: { categories: ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2'], rest: '#a3aaa3', income: '#315c43', expenses: '#e88b32', grid: '#e8ede7', label: '#6f7a70' },
+  dark: { categories: ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef'], rest: '#7d877e', income: '#84af8a', expenses: '#e88b32', grid: '#344438', label: '#a3b0a3' },
+};
+const palette = () => document.documentElement.dataset.theme === 'dark' ? colors.dark : colors.light;
+const monthSizes = { month: 1, quarter: 3, 'half-year': 6, year: 12 };
 const currencies = ['EUR', 'USD', 'INR', 'JPY', 'CNY', 'MYR', 'GBP', 'SGD', 'AED'];
 const categories = ['Food', 'Groceries', 'Apparel', 'Household', 'Pets', 'Social Life', 'Transport', 'Culture', 'Beauty', 'Health', 'Education', 'Gift', 'Miscelaneous', 'Bad Debt', 'Taxes', 'Salary', 'Business', 'Investments', 'Other'];
 const accounts = ['Cash', 'Credit Card', 'Bank Account', 'Gift Coupon'];
@@ -66,6 +72,13 @@ function setupControls() {
     card.insertAdjacentHTML('beforeend', `<div id="breakdown-${period}-summary" class="breakdown-summary"></div>`);
     $('.dashboard-grid').append(card);
   });
+  $('#stats-cards').insertAdjacentHTML('beforebegin', '<div id="overview-status"></div>');
+  $('#statistics-charts').insertAdjacentHTML('beforebegin', '<div id="report-status" role="status"></div>');
+  const detail = document.createElement('article'); detail.id = 'monthly-detail'; detail.className = 'card'; detail.hidden = true;
+  detail.innerHTML = '<div class="card-heading"><div><h2>Monthly detail</h2><p>The figures behind the charts, month by month</p></div></div><div id="monthly-table" class="table-scroll"></div>';
+  $('#transaction-list').insertAdjacentHTML('beforebegin', '<form id="transaction-filters" class="transaction-filters" role="search"><label class="filter-search">Search<input name="q" type="search" maxlength="200" placeholder="Description, note or category"></label><label>Type<select name="type"><option value="">All types</option><option>Income</option><option>Expense</option></select></label><label>Category<select name="category"><option value="">All categories</option></select></label><label>Account<select name="account"><option value="">All accounts</option></select></label><label>From<input name="from" type="date"></label><label>To<input name="to" type="date"></label><button class="button secondary" type="reset">Clear filters</button></form>');
+  categories.forEach(value => $('#transaction-filters [name="category"]').add(new Option(value, value)));
+  accounts.forEach(value => $('#transaction-filters [name="account"]').add(new Option(value, value)));
   const totals = document.createElement('div'); totals.id = 'statistics-totals'; totals.className = 'stats-grid';
   const line = document.createElement('article'); line.className = 'card chart-card';
   line.innerHTML = '<div class="card-heading"><div><h2>Monthly trends</h2><p>Income and expenses over the year</p></div><div class="legend"><span><i class="income-dot"></i> Income</span><span><i class="expense-dot"></i> Expenses</span></div></div><div class="chart-wrap"><canvas id="stats-line-chart" aria-label="Monthly income and expenses line chart" role="img"></canvas></div>';
@@ -80,7 +93,7 @@ function setupControls() {
   incomeChart.querySelector('#stats-category-legend').id = 'stats-income-legend';
   charts.append(incomeChart, line);
   const foreign = document.createElement('article'); foreign.className = 'card foreign-expenses'; foreign.id = 'foreign-expenses';
-  $('#statistics-charts').append(totals, foreign, charts, $('.periods-card'));
+  $('#statistics-charts').append(totals, charts, detail, foreign, $('.periods-card'));
   const gear = document.createElement('a'); gear.href = '#settings'; gear.className = 'header-settings'; gear.setAttribute('aria-label', 'Settings'); gear.textContent = '⚙';
   $('.top-actions').append(gear, $('#logout'));
   $('#transaction-list').classList.add('scroll-list');
@@ -90,6 +103,10 @@ function setupControls() {
   const exportLink = $('a[href^="/api/export"]');
   exportLink.href = '/api/export?format=csv'; exportLink.textContent = 'Export CSV';
   const xlsxLink = exportLink.cloneNode(true); xlsxLink.href = '/api/export?format=xlsx'; xlsxLink.textContent = 'Export XLSX'; exportLink.after(xlsxLink);
+  [[exportLink, 'csv'], [xlsxLink, 'xlsx']].forEach(([link, format]) => link.addEventListener('click', async event => {
+    event.preventDefault();
+    try { await downloadFile(`/api/export?format=${format}`, `finance-backup.${format}`); } catch (error) { handleError(error); }
+  }));
   const importFile = $('#import-file'); importFile.accept = '.csv,.xlsx';
   const importLabel = importFile.closest('label');
   if (importLabel) importLabel.replaceChildren('Import CSV or XLSX', importFile);
@@ -139,7 +156,7 @@ function handleError(error) {
   if (error.status === 401) showAuth();
   notify(error.message || 'Something went wrong. Please try again.', true);
 }
-function showAuth() { state.user = null; report.data = null; report.request++; Object.values(breakdowns).forEach(item => { item.request++; item.data = null; item.anchor = new Date(); }); $('[data-page="admin"]').hidden = true; $('#page-admin').hidden = true; $('#admin-user').replaceChildren(new Option('Select a user', '')); $('#admin-export-users').replaceChildren(); $('#admin-import-results').replaceChildren(); $('#app').hidden = true; $('#auth').hidden = false; }
+function showAuth() { state.user = null; $('#transaction-filters').reset(); report.data = null; report.request++; Object.values(breakdowns).forEach(item => { item.request++; item.data = null; item.anchor = new Date(); }); $('[data-page="admin"]').hidden = true; $('#page-admin').hidden = true; $('#admin-user').replaceChildren(new Option('Select a user', '')); $('#admin-export-users').replaceChildren(); $('#admin-import-results').replaceChildren(); $('#app').hidden = true; $('#auth').hidden = false; }
 function showApp(user) {
   if (!user.is_admin || state.user?.id !== user.id) { $('#admin-user').replaceChildren(new Option('Select a user', '')); $('#admin-export-users').replaceChildren(); $('#admin-import-results').replaceChildren(); }
   state.user = user;
@@ -169,7 +186,7 @@ function navigate() {
   $$('.nav a').forEach(link => { link.classList.toggle('active', link.dataset.page === current); });
   $('.topbar-title').innerHTML = `${{ home: 'The overview', transactions: 'Transactions', statistics: 'Statistics', accounts: 'Accounts', scheduled: 'Scheduled', settings: 'Settings', admin: 'Admin' }[current]} <span>✳</span>`;
   if ((current === 'home' || current === 'statistics') && state.stats) requestAnimationFrame(drawCharts);
-  if (current === 'transactions' && state.user) { state.offset = 0; loadTransactions(); }
+  if (current === 'transactions' && state.user) reloadTransactions();
   if (current === 'scheduled' && state.user) loadRecurring();
   if (current === 'admin') loadAdminUsers();
 }
@@ -209,34 +226,61 @@ async function downloadFile(path, filename, options = {}) {
   const link = document.createElement('a'); link.href = url; link.download = serverName || filename; document.body.append(link); link.click(); link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function reportError(message) { return `<div class="report-error" role="alert"><p>${escapeHTML(message || 'This report could not be loaded.')}</p><button type="button" class="button secondary" data-retry>Try again</button></div>`; }
+function rankedCategories(items, kind) {
+  return (items || []).filter(item => String(item.type).toLowerCase() === kind && Number(item.total) > 0).sort((a, b) => Number(b.total) - Number(a.total));
+}
+function categoryLegend(items, message) {
+  const total = items.reduce((sum, item) => sum + Number(item.total), 0), { categories: hues, rest } = palette();
+  const share = value => (value / total).toLocaleString(undefined, { style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  return items.length ? items.map((item, index) => `<div class="category-row"><i style="background:${hues[index] || rest}"></i><span>${escapeHTML(item.category)}</span><small>${escapeHTML(share(Number(item.total)))}</small><strong>${escapeHTML(money(item.total))}</strong></div>`).join('') : empty(message);
+}
+function monthLabel(value, options = { month: 'short' }) {
+  const [year, month] = String(value || '').split('-').map(Number);
+  return year && month ? new Date(year, month - 1, 1).toLocaleDateString(undefined, options) : '';
+}
+function elapsedMonths(data) {
+  const now = new Date(), current = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  return data.filter(item => String(item.month) <= current);
+}
 function empty(message) { return `<div class="empty">${escapeHTML(message)}</div>`; }
 function foreignLabel(code) {
   return code && state.user?.currency && code !== state.user.currency ? `<span class="foreign-label">Foreign currency: ${escapeHTML(code)}</span>` : '';
 }
-function transactionRows(items, recurring = false) {
-  if (!items.length) return empty(recurring ? 'No scheduled transactions yet.' : 'No transactions yet. Add one to get started.');
+function transactionRows(items, message = 'No transactions yet. Add one to get started.') {
+  if (!items.length) return empty(message);
   return items.map((item, index) => {
     const income = String(item.type).toLowerCase() === 'income';
     const date = item.date || '';
-    const detail = recurring ? [item.repeat, item.end_date ? `until ${item.end_date}` : ''].filter(Boolean).join(' · ') : [item.category, item.account].filter(Boolean).join(' · ');
-    const editable = !recurring && state.user?.status !== 'blocked' && Object.hasOwn(item, 'recurring_id') && item.recurring_id == null;
+    const detail = [item.category, item.account].filter(Boolean).join(' · ');
+    const editable = state.user?.status !== 'blocked' && Object.hasOwn(item, 'recurring_id') && item.recurring_id == null;
     return `<div class="transaction-row"><div class="transaction-icon">${income ? '↙' : '↗'}</div><div class="transaction-info"><strong>${escapeHTML(item.description || item.category || 'Transaction')}</strong><small>${escapeHTML(detail)}</small>${foreignLabel(item.currency)}</div><div class="transaction-amount ${income ? 'income' : ''}">${income ? '+' : '−'}${escapeHTML(money(item.amount, item.currency || currency()))}<small>${escapeHTML(date)}</small></div>${editable ? `<button type="button" class="button secondary transaction-edit" data-transaction-edit="${index}" aria-label="Edit transaction">Edit</button>` : ''}</div>`;
   }).join('');
+}
+function transactionFilters() {
+  return Object.entries(formObject($('#transaction-filters'))).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value);
+}
+function reloadTransactions() {
+  if (!state.user) return;
+  if (state.loading) state.reloadTransactions = true;
+  else { state.offset = 0; loadTransactions(); }
 }
 async function loadTransactions() {
   if (state.loading) return;
   state.loading = true;
+  const filters = transactionFilters();
+  if (!state.offset) $('#transaction-list').innerHTML = empty('Loading transactions…');
   try {
-    const items = await api(`/api/transactions?limit=${state.limit + 1}&offset=${state.offset}`);
+    const items = await api(`/api/transactions?${new URLSearchParams([['limit', state.limit + 1], ['offset', state.offset], ...filters])}`);
     if (!Array.isArray(items)) throw new Error('Unexpected transactions response.');
     const rows = items.slice(0, state.limit);
     if (!state.offset) state.transactionItems = rows;
     else state.transactionItems.push(...rows);
-    $('#transaction-list').innerHTML = transactionRows(state.transactionItems);
+    $('#transaction-list').innerHTML = transactionRows(state.transactionItems, filters.length ? 'No transactions match these filters.' : undefined);
     state.offset += rows.length; state.more = items.length > state.limit;
     $('#next').disabled = !state.more;
-    $('#page-number').textContent = `${state.offset} loaded`;
-  } catch (error) { handleError(error); } finally { state.loading = false; if (state.reloadTransactions) { state.reloadTransactions = false; state.offset = 0; loadTransactions(); } }
+    $('#page-number').textContent = `${state.offset} ${filters.length ? 'matching ' : ''}loaded${state.more ? '' : ' · end of list'}`;
+  } catch (error) { if (!state.offset) { state.transactionItems = []; state.more = false; $('#next').disabled = true; $('#page-number').textContent = ''; $('#transaction-list').innerHTML = reportError(error.message); } handleError(error); } finally { state.loading = false; if (state.reloadTransactions) { state.reloadTransactions = false; state.offset = 0; loadTransactions(); } }
 }
 async function loadRecent() {
   try {
@@ -258,11 +302,12 @@ async function loadStats() {
   try {
     state.stats = await api('/api/stats');
     if (!state.stats || typeof state.stats !== 'object') throw new Error('Unexpected statistics response.');
+    $('#overview-status').replaceChildren();
     renderStats();
     if (state.user?.status !== 'blocked') ['year', 'month'].forEach(loadBreakdown);
-  } catch (error) { handleError(error); }
+  } catch (error) { $('#overview-status').innerHTML = reportError(error.message); handleError(error); }
 }
-function refresh() { loadStats(); if (state.user?.status !== 'blocked') loadReport(); loadRecent(); if (!$('#page-transactions').hidden) { if (state.loading) state.reloadTransactions = true; else { state.offset = 0; loadTransactions(); } } else state.offset = 0; if (!$('#page-scheduled').hidden) loadRecurring(); }
+function refresh() { loadStats(); if (state.user?.status !== 'blocked') loadReport(); loadRecent(); if (!$('#page-transactions').hidden) reloadTransactions(); else state.offset = 0; if (!$('#page-scheduled').hidden) loadRecurring(); }
 function renderStats() {
   const stats = state.stats;
   $('#stats-cards').innerHTML = [['balance', 'YTD balance', '◈', 'Income minus expenses'], ['income', 'YTD income', '↙', 'Money coming in'], ['expenses', 'YTD expenses', '↗', 'Money going out']].map(([key, title, icon, note]) => `<article class="card stat ${key}"><div class="stat-top"><span>${title}</span><span class="stat-icon">${icon}</span></div><div class="stat-value">${escapeHTML(money(stats[key]))}</div><div class="stat-note">${note}</div></article>`).join('');
@@ -270,14 +315,13 @@ function renderStats() {
   $('#account-list').innerHTML = accounts.length ? accounts.map(account => `<article class="card account-card"><div class="stat-top"><span>${escapeHTML(account.account)}</span><span class="stat-icon">▤</span></div><div class="stat-value">${escapeHTML(money(account.balance))}</div><div class="account-meta"><span>Income<strong>${escapeHTML(money(account.income))}</strong></span><span>Expenses<strong>${escapeHTML(money(account.expenses))}</strong></span></div></article>`).join('') : `<div class="card">${empty('Your accounts will appear here when you add transactions.')}</div>`;
   const periods = stats.periods || {};
   $('#period-list').innerHTML = [['month', 'This month'], ['ytd', 'Year to date'], ['monthly_average', 'Monthly average'], ['yearly_average', 'Yearly average']].map(([key, label]) => `<div class="period"><h3>${label}</h3>${['income', 'expenses', 'balance'].map(field => `<p><span>${field[0].toUpperCase() + field.slice(1)}</span><strong>${escapeHTML(money(periods[key]?.[field]))}</strong></p>`).join('')}</div>`).join('');
-  const categories = (stats.categories || []).filter(item => String(item.type).toLowerCase() === 'expense' && Number(item.total) > 0);
+  const categories = rankedCategories(stats.categories, 'expense');
   $('#donut-total').textContent = money(categories.reduce((sum, item) => sum + Number(item.total), 0));
-  $('#category-legend').innerHTML = categories.length ? categories.map((item, index) => `<div class="category-row"><i style="background:${colors[index % colors.length]}"></i>${escapeHTML(item.category)}<strong>${escapeHTML(money(item.total))}</strong></div>`).join('') : empty('No expenses to display yet.');
+  $('#category-legend').innerHTML = categoryLegend(categories, 'No expenses to display yet.');
   if (!$('#page-home').hidden || !$('#page-statistics').hidden) requestAnimationFrame(drawCharts);
 }
 async function loadReport() {
-  const sizes = { month: 1, quarter: 3, 'half-year': 6, year: 12 };
-  const size = sizes[report.period], year = report.anchor.getFullYear();
+  const size = monthSizes[report.period], year = report.anchor.getFullYear();
   const month = Math.floor(report.anchor.getMonth() / size) * size;
   const start = new Date(year, month, 1), end = new Date(year, month + size - 1, 1), now = new Date();
   const format = date => date.toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
@@ -285,25 +329,33 @@ async function loadReport() {
   $('#report-next').disabled = start.getFullYear() === now.getFullYear() && Math.floor(now.getMonth() / size) * size === month;
   const current = ++report.request;
   $('#statistics-charts').hidden = true;
+  $('#report-status').innerHTML = empty('Loading report…');
   try {
     const data = await api(`/api/stats?period=${report.period}&date=${year}-${String(month + 1).padStart(2, '0')}-01`);
     if (current !== report.request) return;
     report.data = data;
+    $('#report-status').replaceChildren();
     $('#statistics-charts').hidden = false;
+    renderMonthlyTable(data);
     const foreign = data.foreign_totals || [];
-    $('#foreign-expenses').innerHTML = `<div class="card-heading"><div><h2>Foreign currency income and expenses</h2><p>For the selected period. Converted amounts are included in totals and use transaction-date rates.</p></div></div>${foreign.length ? `<div class="foreign-expense-list">${foreign.map(item => `<div class="foreign-expense-row"><strong>${escapeHTML(item.type)} · ${escapeHTML(item.currency)}</strong><span>${escapeHTML(money(item.total, item.currency))}</span><span>Converted: ${escapeHTML(money(item.converted_total))}</span></div>`).join('')}</div>` : empty('No foreign currency income or expenses in this period.')}`;
+    $('#foreign-expenses').innerHTML = `<div class="card-heading"><div><h2>Foreign currency income and expenses</h2><p>For the selected period. Converted amounts are included in totals and use transaction-date rates.</p></div></div>${foreign.length ? `<div class="table-scroll"><table><thead><tr><th scope="col">Type</th><th scope="col">Currency</th><th scope="col" class="numeric">Original amount</th><th scope="col" class="numeric">Converted to ${escapeHTML(currency())}</th></tr></thead><tbody>${foreign.map(item => `<tr><td>${escapeHTML(item.type)}</td><td>${escapeHTML(item.currency)}</td><td class="numeric">${escapeHTML(money(item.total, item.currency))}</td><td class="numeric">${escapeHTML(money(item.converted_total))}</td></tr>`).join('')}</tbody></table></div>` : empty('No foreign currency income or expenses in this period.')}`;
     $('#statistics-totals').innerHTML = [['income', 'Income'], ['expenses', 'Expenses'], ['balance', 'Balance']].map(([key, label]) => `<article class="card statistics-total"><div class="stat-top">${label}</div><div class="stat-value ${key === 'balance' ? (Number(data[key]) < 0 ? 'negative-balance' : 'positive-balance') : key === 'expenses' ? 'expense-value' : ''}">${escapeHTML(money(data[key]))}</div></article>`).join('');
     [['Expense', 'donut', 'category'], ['Income', 'income', 'income']].forEach(([kind, totalId, legendId]) => {
-      const items = (data.categories || []).filter(item => item.type === kind && Number(item.total) > 0);
+      const items = rankedCategories(data.categories, kind.toLowerCase());
       $(`#stats-${totalId}-total`).textContent = money(items.reduce((sum, item) => sum + Number(item.total), 0));
-      $(`#stats-${legendId}-legend`).innerHTML = items.length ? items.map((item, index) => `<div class="category-row"><i style="background:${colors[index % colors.length]}"></i>${escapeHTML(item.category)}<strong>${escapeHTML(money(item.total))}</strong></div>`).join('') : empty(`No ${kind.toLowerCase()} to display.`);
+      $(`#stats-${legendId}-legend`).innerHTML = categoryLegend(items, `No ${kind.toLowerCase()} in this period.`);
     });
     if (!$('#page-statistics').hidden) requestAnimationFrame(drawCharts);
-  } catch (error) { if (current === report.request) handleError(error); }
+  } catch (error) { if (current === report.request) { report.data = null; $('#report-status').innerHTML = reportError(error.message); handleError(error); } }
+}
+function renderMonthlyTable(data) {
+  const months = elapsedMonths(data.monthly || []), cells = item => ['income', 'expenses', 'balance'].map(key => `<td class="numeric">${escapeHTML(money(item[key]))}</td>`).join('');
+  $('#monthly-detail').hidden = (data.monthly || []).length < 2 || !months.length;
+  $('#monthly-table').innerHTML = `<table><thead><tr><th scope="col">Month</th><th scope="col" class="numeric">Income</th><th scope="col" class="numeric">Expenses</th><th scope="col" class="numeric">Balance</th></tr></thead><tbody>${months.map(item => `<tr><th scope="row">${escapeHTML(monthLabel(item.month, { month: 'long', year: 'numeric' }))}</th>${cells(item)}</tr>`).join('')}</tbody><tfoot><tr><th scope="row">Total</th>${cells(data)}</tr></tfoot></table>`;
 }
 $('#report-period').addEventListener('change', event => { report.period = event.target.value; report.anchor = new Date(); loadReport(); });
-$('#report-previous').addEventListener('click', () => { const size = { month: 1, quarter: 3, 'half-year': 6, year: 12 }[report.period]; report.anchor = new Date(report.anchor.getFullYear(), Math.floor(report.anchor.getMonth() / size) * size - size, 1); loadReport(); });
-$('#report-next').addEventListener('click', () => { const size = { month: 1, quarter: 3, 'half-year': 6, year: 12 }[report.period]; report.anchor = new Date(report.anchor.getFullYear(), Math.floor(report.anchor.getMonth() / size) * size + size, 1); loadReport(); });
+$('#report-previous').addEventListener('click', () => { const size = monthSizes[report.period]; report.anchor = new Date(report.anchor.getFullYear(), Math.floor(report.anchor.getMonth() / size) * size - size, 1); loadReport(); });
+$('#report-next').addEventListener('click', () => { const size = monthSizes[report.period]; report.anchor = new Date(report.anchor.getFullYear(), Math.floor(report.anchor.getMonth() / size) * size + size, 1); loadReport(); });
 function breakdownKey(period, date) {
   const year = String(date.getFullYear()).padStart(4, '0');
   return period === 'year' ? year : `${year}-${String(date.getMonth() + 1).padStart(2, '0')}`;
@@ -314,6 +366,7 @@ function breakdownPeriods(period) {
 async function loadBreakdown(period) {
   const item = breakdowns[period], key = breakdownKey(period, item.anchor), current = ++item.request;
   const buttons = $$(`[data-breakdown="${period}"]`);
+  const enableNavigation = () => { const periods = breakdownPeriods(period); buttons.forEach(button => { button.disabled = !periods.some(value => Number(button.dataset.direction) < 0 ? value < key : value > key); }); };
   buttons.forEach(button => { button.disabled = true; });
   $(`#breakdown-${period}-label`).textContent = period === 'year' ? key : item.anchor.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
   item.data = null;
@@ -325,14 +378,12 @@ async function loadBreakdown(period) {
     const data = await api(`/api/stats?period=${period}&date=${period === 'year' ? key + '-01-01' : key + '-01'}`);
     if (current !== item.request) return;
     item.data = data;
-    const entries = (data.categories || []).filter(entry => entry.type === 'Expense' && Number(entry.total) > 0);
     $(`#breakdown-${period}-total`).textContent = money(data.expenses);
-    $(`#breakdown-${period}-legend`).innerHTML = entries.length ? entries.map((entry, index) => `<div class="category-row"><i style="background:${colors[index % colors.length]}"></i>${escapeHTML(entry.category)}<strong>${escapeHTML(money(entry.total))}</strong></div>`).join('') : empty('No expenses to display.');
+    $(`#breakdown-${period}-legend`).innerHTML = categoryLegend(rankedCategories(data.categories, 'expense'), 'No expenses in this period.');
     $(`#breakdown-${period}-summary`).innerHTML = `<span>Income <strong>${escapeHTML(money(data.income))}</strong></span><span>Expenses <strong>${escapeHTML(money(data.expenses))}</strong></span>`;
-    const periods = breakdownPeriods(period);
-    buttons.forEach(button => { button.disabled = !periods.some(value => Number(button.dataset.direction) < 0 ? value < key : value > key); });
+    enableNavigation();
     if (!$('#page-home').hidden) requestAnimationFrame(drawCharts);
-  } catch (error) { if (current === item.request) { item.data = null; $(`#breakdown-${period}-total`).textContent = '—'; $(`#breakdown-${period}-legend`).innerHTML = empty('Unable to load this breakdown.'); $(`#breakdown-${period}-summary`).replaceChildren(); handleError(error); } }
+  } catch (error) { if (current === item.request) { item.data = null; $(`#breakdown-${period}-total`).textContent = '—'; $(`#breakdown-${period}-legend`).innerHTML = reportError('Unable to load this breakdown.'); $(`#breakdown-${period}-summary`).replaceChildren(); enableNavigation(); handleError(error); } }
 }
 $$('[data-breakdown]').forEach(button => button.addEventListener('click', () => {
   const period = button.dataset.breakdown, item = breakdowns[period], key = breakdownKey(period, item.anchor);
@@ -357,47 +408,47 @@ function drawCharts() {
   const flow = prepareCanvas($(`#${prefix}flow-chart`));
   $(`#${prefix}flow-empty`).hidden = monthly.some(item => Number(item.income) || Number(item.expenses));
   if (flow && monthly.length) {
-    const { ctx, width, height } = flow; const data = monthly.slice(-12); const max = Math.max(1, ...data.flatMap(item => [Number(item.income) || 0, Number(item.expenses) || 0]));
+    const { ctx, width, height } = flow, theme = palette(); const data = monthly.slice(-12); const max = Math.max(1, ...data.flatMap(item => [Number(item.income) || 0, Number(item.expenses) || 0]));
     const left = 42, bottom = 25, top = 12, plot = height - bottom - top, step = (width - left - 5) / data.length;
     ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) { const y = top + plot * i / 4; ctx.strokeStyle = '#e8ede7'; ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(width, y); ctx.stroke(); ctx.fillStyle = '#99a59a'; ctx.fillText(new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(max * (4 - i) / 4), left - 7, y + 3); }
-    data.forEach((item, i) => { const x = left + step * i + step / 2; const bar = Math.min(18, step * .27); [item.income, item.expenses].forEach((value, j) => { const h = Math.max(0, Number(value) || 0) / max * plot; ctx.fillStyle = j ? '#c9dc9d' : '#315c43'; ctx.fillRect(x + (j ? 2 : -bar - 2), top + plot - h, bar, h); }); ctx.fillStyle = '#99a59a'; ctx.textAlign = 'center'; ctx.fillText(String(item.month || '').slice(0, 7), x, height - 5, Math.max(step - 2, 1)); });
+    for (let i = 0; i <= 4; i++) { const y = top + plot * i / 4; ctx.strokeStyle = theme.grid; ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(width, y); ctx.stroke(); ctx.fillStyle = theme.label; ctx.fillText(new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(max * (4 - i) / 4), left - 7, y + 3); }
+    data.forEach((item, i) => { const x = left + step * i + step / 2; const bar = Math.min(18, step * .27); [item.income, item.expenses].forEach((value, j) => { const h = Math.max(0, Number(value) || 0) / max * plot; ctx.fillStyle = j ? theme.expenses : theme.income; ctx.fillRect(x + (j ? 2 : -bar - 2), top + plot - h, bar, h); }); ctx.fillStyle = theme.label; ctx.textAlign = 'center'; ctx.fillText(monthLabel(item.month), x, height - 5, Math.max(step - 2, 1)); });
   }
-  const donut = prepareCanvas($(`#${prefix}category-chart`));
-  if (donut) {
-    const { ctx, width, height } = donut; const categories = (chartStats.categories || []).filter(item => String(item.type).toLowerCase() === 'expense' && Number(item.total) > 0); const total = categories.reduce((sum, item) => sum + Number(item.total), 0); let angle = -Math.PI / 2;
-    ctx.lineWidth = 22; ctx.strokeStyle = '#edf1e9'; ctx.beginPath(); ctx.arc(width / 2, height / 2, Math.min(width, height) / 2 - 13, 0, Math.PI * 2); ctx.stroke();
-    categories.forEach((item, i) => { const end = angle + Number(item.total) / total * Math.PI * 2; ctx.strokeStyle = colors[i % colors.length]; ctx.beginPath(); ctx.arc(width / 2, height / 2, Math.min(width, height) / 2 - 13, angle, end); ctx.stroke(); angle = end; });
-  }
+  drawDonut($(`#${prefix}category-chart`), rankedCategories(chartStats.categories, 'expense'));
   if (prefix) {
-    const income = prepareCanvas($('#stats-income-chart'));
-    if (income) {
-      const { ctx, width, height } = income; const items = (chartStats.categories || []).filter(item => String(item.type).toLowerCase() === 'income' && Number(item.total) > 0); const total = items.reduce((sum, item) => sum + Number(item.total), 0); let angle = -Math.PI / 2;
-      ctx.lineWidth = 22; ctx.strokeStyle = '#edf1e9'; ctx.beginPath(); ctx.arc(width / 2, height / 2, Math.min(width, height) / 2 - 13, 0, Math.PI * 2); ctx.stroke();
-      items.forEach((item, i) => { const end = angle + Number(item.total) / total * Math.PI * 2; ctx.strokeStyle = colors[i % colors.length]; ctx.beginPath(); ctx.arc(width / 2, height / 2, Math.min(width, height) / 2 - 13, angle, end); ctx.stroke(); angle = end; });
-    }
+    drawDonut($('#stats-income-chart'), rankedCategories(chartStats.categories, 'income'));
     const line = prepareCanvas($('#stats-line-chart'));
-    if (line) drawLineChart(line.ctx, line.width, line.height, monthly);
-  } else {
-    ['year', 'month'].forEach(period => {
-      const canvas = prepareCanvas($(`#breakdown-${period}-chart`));
-      if (!canvas) return;
-      const { ctx, width, height } = canvas, entries = (breakdowns[period].data?.categories || []).filter(entry => entry.type === 'Expense' && Number(entry.total) > 0);
-      const total = entries.reduce((sum, entry) => sum + Number(entry.total), 0); let angle = -Math.PI / 2;
-      ctx.lineWidth = 22; ctx.strokeStyle = '#edf1e9'; ctx.beginPath(); ctx.arc(width / 2, height / 2, Math.min(width, height) / 2 - 13, 0, Math.PI * 2); ctx.stroke();
-      entries.forEach((entry, index) => { const end = angle + Number(entry.total) / total * Math.PI * 2; ctx.strokeStyle = colors[index % colors.length]; ctx.beginPath(); ctx.arc(width / 2, height / 2, Math.min(width, height) / 2 - 13, angle, end); ctx.stroke(); angle = end; });
-    });
-  }
+    if (line) drawLineChart(line.ctx, line.width, line.height, monthly, palette());
+  } else ['year', 'month'].forEach(period => drawDonut($(`#breakdown-${period}-chart`), rankedCategories(breakdowns[period].data?.categories, 'expense')));
 }
-function drawLineChart(ctx, width, height, data) {
+function drawDonut(canvas, items) {
+  const donut = prepareCanvas(canvas);
+  if (!donut) return;
+  const { ctx, width, height } = donut, { categories: hues, rest, grid } = palette();
+  const total = items.reduce((sum, item) => sum + Number(item.total), 0), radius = Math.min(width, height) / 2 - 13;
+  const arc = (color, from, to) => { ctx.strokeStyle = color; ctx.beginPath(); ctx.arc(width / 2, height / 2, radius, from, to); ctx.stroke(); };
+  ctx.lineWidth = 22; arc(grid, 0, Math.PI * 2);
+  const gap = items.length > 1 ? 1 / radius : 0;
+  let angle = -Math.PI / 2;
+  items.forEach((item, index) => { const sweep = Number(item.total) / total * Math.PI * 2; arc(hues[index] || rest, angle, angle + Math.max(sweep - gap, sweep / 2)); angle += sweep; });
+}
+function drawLineChart(ctx, width, height, data, theme) {
   if (!data.length) return;
   const left = 42, right = 12, top = 14, bottom = 25, plot = height - top - bottom;
   const max = Math.max(1, ...data.flatMap(item => [Number(item.income) || 0, Number(item.expenses) || 0]));
   ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
-  for (let i = 0; i <= 4; i++) { const y = top + plot * i / 4; ctx.strokeStyle = '#e8ede7'; ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(width - right, y); ctx.stroke(); ctx.fillStyle = '#879088'; ctx.fillText(new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(max * (4 - i) / 4), left - 7, y + 3); }
+  for (let i = 0; i <= 4; i++) { const y = top + plot * i / 4; ctx.strokeStyle = theme.grid; ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(width - right, y); ctx.stroke(); ctx.fillStyle = theme.label; ctx.fillText(new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(max * (4 - i) / 4), left - 7, y + 3); }
   const x = i => left + (width - left - right) * i / Math.max(1, data.length - 1);
-  [['income', '#315c43'], ['expenses', '#e88b32']].forEach(([key, color]) => { ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath(); data.forEach((item, i) => { const y = top + plot * (1 - (Number(item[key]) || 0) / max); if (i) ctx.lineTo(x(i), y); else ctx.moveTo(x(i), y); }); ctx.stroke(); });
-  ctx.fillStyle = '#879088'; ctx.textAlign = 'center'; data.forEach((item, i) => ctx.fillText(String(item.month || '').slice(5, 7), x(i), height - 5));
+  // Stop the line at the current month, otherwise future months look like a drop to zero.
+  const plotted = elapsedMonths(data);
+  ['income', 'expenses'].forEach(key => {
+    const y = item => top + plot * (1 - (Number(item[key]) || 0) / max);
+    ctx.strokeStyle = ctx.fillStyle = theme[key]; ctx.lineWidth = 2; ctx.beginPath();
+    plotted.forEach((item, i) => { if (i) ctx.lineTo(x(i), y(item)); else ctx.moveTo(x(i), y(item)); }); ctx.stroke();
+    // One month on its own can't make a line, so draw a dot.
+    if (plotted.length === 1) { ctx.beginPath(); ctx.arc(x(0), y(plotted[0]), 4, 0, Math.PI * 2); ctx.fill(); }
+  });
+  ctx.fillStyle = theme.label; ctx.textAlign = 'center'; data.forEach((item, i) => ctx.fillText(monthLabel(item.month), x(i), height - 5));
 }
 function summaryImage() {
   if (!state.stats) throw new Error('Statistics are not available yet.');
@@ -408,7 +459,7 @@ function summaryImage() {
   [['BALANCE', state.stats.balance], ['INCOME', state.stats.income], ['EXPENSES', state.stats.expenses]].forEach(([label, value], i) => { const x = 70 + i * 365; ctx.fillStyle = '#fff'; ctx.fillRect(x, 330, 330, 155); ctx.fillStyle = '#879088'; ctx.font = 'bold 16px sans-serif'; ctx.fillText(label, x + 24, 375); ctx.fillStyle = '#264d3a'; ctx.font = 'bold 31px sans-serif'; ctx.fillText(money(value), x + 24, 435, 280); });
   ctx.fillStyle = '#202b24'; ctx.font = 'bold 20px sans-serif'; ctx.fillText('Monthly income and expenses', 70, 535);
   ctx.font = '16px sans-serif'; ctx.fillStyle = '#315c43'; ctx.fillText('■ Income', 780, 535); ctx.fillStyle = '#e88b32'; ctx.fillText('■ Expenses', 910, 535);
-  ctx.save(); ctx.translate(70, 555); drawLineChart(ctx, 1060, 260, state.stats.monthly || []); ctx.restore();
+  ctx.save(); ctx.translate(70, 555); drawLineChart(ctx, 1060, 260, state.stats.monthly || [], colors.light); ctx.restore();
   ctx.fillStyle = '#879088'; ctx.font = '18px sans-serif'; ctx.fillText(`Your money, in focus  •  ${new Date().toLocaleDateString()}`, 70, 875);
   return canvas.toDataURL('image/png');
 }
@@ -443,6 +494,10 @@ window.addEventListener('resize', () => { if (!$('#page-home').hidden || !$('#pa
 $('#previous').hidden = true;
 $('#next').textContent = 'Load more ↓';
 $('#next').addEventListener('click', () => { if (state.more) loadTransactions(); });
+$('#transaction-filters').addEventListener('submit', event => { event.preventDefault(); reloadTransactions(); });
+$('#transaction-filters').addEventListener('reset', () => setTimeout(reloadTransactions));
+$('#transaction-filters').addEventListener('input', () => { clearTimeout(reloadTransactions.timer); reloadTransactions.timer = setTimeout(reloadTransactions, 300); });
+document.addEventListener('click', event => { if (event.target.closest('[data-retry]')) refresh(); });
 $('#transaction-list').addEventListener('scroll', event => { const list = event.currentTarget; if (state.more && list.scrollTop + list.clientHeight >= list.scrollHeight - 40) loadTransactions(); });
 function openTransaction(recurring, item = null) {
   state.recurring = recurring; state.editingItem = item; const form = $('#transaction-form'); form.reset();
@@ -499,7 +554,7 @@ $('#profile-form').addEventListener('submit', async event => {
 });
 $('#theme').addEventListener('change', async event => {
   const value = event.target.value;
-  try { state.user = { ...state.user, ...await api('/api/me', { method: 'PUT', body: { theme: value } }) }; setTheme(state.user.theme); notify('Theme saved.'); }
+  try { state.user = { ...state.user, ...await api('/api/me', { method: 'PUT', body: { theme: value } }) }; setTheme(state.user.theme); refresh(); notify('Theme saved.'); }
   catch (error) { setTheme(state.user?.theme || 'Light'); handleError(error); }
 });
 $('#import-file').addEventListener('change', async event => {

@@ -78,6 +78,11 @@ before extending them. Recurring entries are generated through the current date
 when data is accessed, including missed historical occurrences. An omitted end
 date continues until completion or an end date is set.
 
+The transactions page can be searched and filtered by type, category, account and
+date range. `GET /api/transactions` accepts the same optional filters as `q`,
+`type`, `category`, `account`, `from` and `to` (inclusive ISO dates), alongside
+`limit` and `offset`.
+
 The first registered user is the administrator. The admin area provides
 user data export, import and clearing, a complete database backup, and user
 access controls. Database backups contain private data and password hashes and
@@ -106,6 +111,7 @@ transaction date (the latest available earlier rate on non-publication days).
 Rates are cached in SQLite; an internet connection is needed for uncached rates.
 If rates are unavailable, summaries report an error rather than omit entries.
 Foreign-currency expenses are also displayed separately in their original currency.
+Period reports only need rates for transactions inside the selected period.
 Future-dated transactions do not appear in current summaries. Monthly averages
 are year-to-date totals divided by the current month number; yearly averages
 divide all historical totals by the number of calendar years represented,
